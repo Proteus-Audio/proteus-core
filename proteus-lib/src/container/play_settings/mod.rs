@@ -110,6 +110,17 @@ pub struct SettingsTrack {
     pub shuffle_points: Vec<String>,
 }
 
+impl SettingsTrack {
+    /// Number of playback slots this track occupies; zero when nothing can play.
+    pub(crate) fn slot_span(&self) -> usize {
+        if self.ids.is_empty() {
+            0
+        } else {
+            self.selections_count as usize
+        }
+    }
+}
+
 /// Shared payload used by versioned `play_settings.json` schemas.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlaySettingsPayload {

@@ -128,15 +128,9 @@ fn process_effects(samples: &[f32], state: &mut MixLoopState) {
         let len = old_out.len().max(state.effect_scratch_a.len());
         state.effect_scratch_b.clear();
         state.effect_scratch_b.reserve(len);
-        let mix = if transition.total_samples == 0 {
-            1.0
-        } else {
-            let done = transition
-                .total_samples
-                .saturating_sub(transition.remaining_samples);
-            (done as f32 / transition.total_samples as f32).clamp(0.0, 1.0)
-        };
+        let channels = state.effect_context.channels().max(1);
         for i in 0..len {
+            let mix = transition.new_chain_mix(i, channels);
             let o = old_out.get(i).copied().unwrap_or(0.0);
             let n = state.effect_scratch_a.get(i).copied().unwrap_or(0.0);
             state.effect_scratch_b.push((o * (1.0 - mix)) + (n * mix));
@@ -172,16 +166,16 @@ fn process_effects(samples: &[f32], state: &mut MixLoopState) {
         }
     }
 
-    // Finalize transition: adopt new effects as the local chain and sync shared.
+    // Finalize transition: adopt new effects as the local chain.
     if state
         .active_inline_transition
         .as_ref()
         .is_some_and(|transition| transition.remaining_samples == 0)
     {
         if let Some(transition) = state.active_inline_transition.take() {
-            let completed = transition.new_effects;
-            *state.lock_effects_recoverable() = completed.clone();
-            state.local_effects = completed;
+            // The shared chain already adopted these settings when the update
+            // was accepted, and may have been edited since.
+            state.local_effects = transition.new_effects;
             state.effect_enable_fades = vec![None; state.local_effects.len()];
             state.effect_metering.reset_for_chain(
                 &state.local_effects,
@@ -310,7 +304,6 @@ pub(super) fn apply_effect_runtime_updates(state: &mut MixLoopState) {
         }
         state.effect_enable_fades = vec![None; state.local_effects.len()];
         state.active_inline_transition = None;
-        state.lock_inline_effects_update_recoverable().take();
         state.effect_context = rebuild_effect_context(&state.prot, &state.buffer_settings);
         state.last_effects_reset = current_reset;
         state
@@ -319,8 +312,14 @@ pub(super) fn apply_effect_runtime_updates(state: &mut MixLoopState) {
     }
 
     let pending_update = {
+        // Publish the new chain while holding the pending lock, so a seek or
+        // restart always finds it either pending or in the shared chain.
         let mut pending = state.lock_inline_effects_update_recoverable();
-        pending.take()
+        let update = pending.take();
+        if let Some(update) = update.as_ref() {
+            *state.lock_effects_recoverable() = update.effects.clone();
+        }
+        update
     };
     if let Some(update) = pending_update {
         let transition_samples = ((update.transition_ms / 1000.0)
@@ -328,12 +327,11 @@ pub(super) fn apply_effect_runtime_updates(state: &mut MixLoopState) {
             .round() as usize
             * state.audio_info.channels.max(1) as usize;
         if transition_samples == 0 {
-            // Instant replacement: adopt new chain as local, sync shared.
+            // Instant replacement: adopt new chain as local.
             state.local_effects = update.effects;
             for effect in state.local_effects.iter_mut() {
                 effect.warm_up(&state.effect_context);
             }
-            *state.lock_effects_recoverable() = state.local_effects.clone();
             state.effect_enable_fades = vec![None; state.local_effects.len()];
             state.active_inline_transition = None;
             state.effect_metering.reset_for_chain(
@@ -424,35 +422,35 @@ fn drain_effect_settings_commands(state: &mut MixLoopState) {
             EffectSettingsCommand::SetReverbEnabled(enabled) => {
                 let mut indices = Vec::new();
                 for (index, effect) in state.local_effects.iter().enumerate() {
-                    if effect.as_convolution_reverb().is_some()
-                        || effect.as_delay_reverb().is_some()
-                        || effect.as_diffusion_reverb().is_some()
-                    {
+                    if is_reverb(effect) {
                         indices.push(index);
                     }
                 }
                 for index in indices {
                     schedule_effect_enable_fade(state, index, enabled);
                 }
+                for effect in incoming_effects(state) {
+                    if is_reverb(effect) {
+                        set_effect_enabled(effect, enabled);
+                    }
+                }
             }
             EffectSettingsCommand::SetReverbMix(dry_wet) => {
                 let clamped = dry_wet.clamp(0.0, 1.0);
                 for effect in state.local_effects.iter_mut() {
-                    if let Some(e) = effect.as_convolution_reverb_mut() {
-                        e.dry_wet = clamped;
-                    }
-                    if let Some(e) = effect.as_delay_reverb_mut() {
-                        e.mix = clamped;
-                    }
-                    if let Some(e) = effect.as_diffusion_reverb_mut() {
-                        e.mix = clamped;
-                    }
+                    apply_effect_parameter(effect, EffectParameter::ReverbMix(clamped));
+                }
+                for effect in incoming_effects(state) {
+                    apply_effect_parameter(effect, EffectParameter::ReverbMix(clamped));
                 }
             }
             EffectSettingsCommand::SetEffectParameter {
                 effect_index,
                 parameter,
             } => {
+                if let Some(effect) = incoming_effects(state).get_mut(effect_index) {
+                    apply_effect_parameter(effect, parameter.clone());
+                }
                 if let Some(effect) = state.local_effects.get_mut(effect_index) {
                     apply_effect_parameter(effect, parameter);
                 }
@@ -461,10 +459,31 @@ fn drain_effect_settings_commands(state: &mut MixLoopState) {
                 effect_index,
                 enabled,
             } => {
+                if let Some(effect) = incoming_effects(state).get_mut(effect_index) {
+                    set_effect_enabled(effect, enabled);
+                }
                 schedule_effect_enable_fade(state, effect_index, enabled);
             }
         }
     }
+}
+
+/// Effects being faded in by an active inline transition, if any.
+fn incoming_effects(state: &mut MixLoopState) -> &mut [crate::dsp::effects::AudioEffect] {
+    state
+        .active_inline_transition
+        .as_mut()
+        .map_or(&mut [], |transition| transition.new_effects.as_mut_slice())
+}
+
+fn is_reverb(effect: &crate::dsp::effects::AudioEffect) -> bool {
+    use crate::dsp::effects::AudioEffect;
+    matches!(
+        effect,
+        AudioEffect::ConvolutionReverb(_)
+            | AudioEffect::DelayReverb(_)
+            | AudioEffect::DiffusionReverb(_)
+    )
 }
 
 fn schedule_effect_enable_fade(state: &mut MixLoopState, effect_index: usize, enabled: bool) {

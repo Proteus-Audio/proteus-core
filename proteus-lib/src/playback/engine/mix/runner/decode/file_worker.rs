@@ -17,7 +17,7 @@ use crate::tools::decode::open_file;
 
 use super::super::super::buffer_mixer::{DecodeBackpressure, SourceKey};
 use super::super::super::decoder_events::DecodeWorkerEvent;
-use super::{decode_and_forward_packet, packet_ts_seconds, ForwardInfra, StartupLog};
+use super::{decode_and_forward_packet, packet_timing, ForwardInfra, StartupLog};
 
 /// Spawn a decode worker for one standalone audio file source.
 pub(crate) fn spawn_file_decode_worker(
@@ -201,9 +201,9 @@ fn decode_file_packets(
             continue;
         }
 
-        let packet_ts = packet_ts_seconds(packet.ts(), time_base, sample_rate, start_time);
+        let timing = packet_timing(packet.ts(), time_base, sample_rate, start_time);
         if !decode_and_forward_packet(
-            decoder, &packet, channels, source_key, &infra, &mut log, packet_ts,
+            decoder, &packet, channels, source_key, &infra, &mut log, timing,
         ) {
             break;
         }

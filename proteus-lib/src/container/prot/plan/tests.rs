@@ -184,3 +184,35 @@ fn get_shuffle_schedule_groups_by_paths_track_selections_count() {
         ]
     );
 }
+
+fn paths_track(file: Option<&str>, level: f32, selections_count: u32) -> PathsTrack {
+    PathsTrack {
+        file_paths: file.into_iter().map(str::to_string).collect(),
+        level,
+        pan: 0.0,
+        selections_count,
+        shuffle_points: vec![],
+    }
+}
+
+#[test]
+fn unplayable_tracks_do_not_shift_mix_slots() {
+    // Only the playable track gets a slot, so slot 0 must carry its settings.
+    let mut prot = prot_from_paths(
+        vec![
+            paths_track(None, 0.1, 1),
+            paths_track(Some("muted.wav"), 0.2, 0),
+            paths_track(Some("a.wav"), 0.7, 1),
+        ],
+        vec!["muted.wav".to_string(), "a.wav".to_string()],
+    );
+
+    assert_eq!(prot.logical_track_slot_spans(), vec![1]);
+    assert_eq!(prot.get_track_mix_settings().len(), 1);
+    assert_eq!(prot.get_track_mix_settings().get(&0), Some(&(0.7, 0.0)));
+    assert_eq!(prot.linked_slot_indices(0), Some(vec![0]));
+    assert_eq!(prot.linked_slot_indices(1), None);
+
+    assert!(prot.set_slot_mix_settings(0, 0.5, 0.0));
+    assert_eq!(prot.get_track_mix_settings().get(&0), Some(&(0.5, 0.0)));
+}

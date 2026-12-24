@@ -95,7 +95,8 @@ impl Reporter {
                 break;
             }
 
-            std::thread::sleep(self.interval);
+            // Parking lets `stop` wake the thread instead of waiting out the interval.
+            std::thread::park_timeout(self.interval);
         }
     }
 
@@ -121,6 +122,7 @@ impl Reporter {
             })
             .take()
         {
+            handle.thread().unpark();
             if handle.thread().id() == std::thread::current().id() {
                 log::warn!("reporter stop called from reporter thread; skipping join");
             } else if handle.join().is_err() {

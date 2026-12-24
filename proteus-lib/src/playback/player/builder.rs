@@ -4,6 +4,7 @@ use rodio::Sink;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex};
 
+use super::abort::AbortSignal;
 use super::{
     default_output_stream_handle, Player, PlayerInitError, PlayerInitOptions, PlayerSource,
     PlayerState, WorkerNotify, OUTPUT_METER_REFRESH_HZ,
@@ -36,7 +37,7 @@ impl Player {
             info,
             finished_tracks: Arc::new(Mutex::new(Vec::new())),
             state: Arc::new(Mutex::new(PlayerState::Stopped)),
-            abort: Arc::new(AtomicBool::new(false)),
+            abort: AbortSignal::default(),
             ts: Arc::new(Mutex::new(0.0)),
             playback_thread_exists: Arc::new(AtomicBool::new(true)),
             playback_thread_handle: Arc::new(Mutex::new(None)),

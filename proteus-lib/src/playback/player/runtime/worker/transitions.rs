@@ -72,8 +72,7 @@ fn handle_pausing(
         return false;
     }
     pause_sink(ctx, loop_state, sink, 0.1);
-    ctx.lock_play_state_invariant()
-        .clone_from(&PlayerState::Paused);
+    commit_transition(ctx, PlayerState::Pausing, PlayerState::Paused);
     true
 }
 
@@ -113,9 +112,19 @@ fn handle_resuming_commit(
     };
 
     resume_sink(ctx, sink, fade_length);
-    ctx.lock_play_state_invariant()
-        .clone_from(&PlayerState::Playing);
+    commit_transition(ctx, PlayerState::Resuming, PlayerState::Playing);
     true
+}
+
+// Finish a fade-driven transition unless a newer request replaced it mid-fade.
+fn commit_transition(ctx: &ThreadContext, requested: PlayerState, reached: PlayerState) {
+    commit_state(&mut ctx.lock_play_state_invariant(), requested, reached);
+}
+
+fn commit_state(state: &mut PlayerState, requested: PlayerState, reached: PlayerState) {
+    if *state == requested {
+        *state = reached;
+    }
 }
 
 // Apply the configured transport action after a natural end-of-stream.
@@ -151,4 +160,23 @@ pub(super) fn apply_end_of_stream_action(ctx: &ThreadContext, loop_state: &LoopS
     }
 
     ctx.last_time_update_ms.store(now_ms(), Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{commit_state, PlayerState};
+
+    #[test]
+    fn commit_state_reaches_target_when_request_still_stands() {
+        let mut state = PlayerState::Pausing;
+        commit_state(&mut state, PlayerState::Pausing, PlayerState::Paused);
+        assert_eq!(state, PlayerState::Paused);
+    }
+
+    #[test]
+    fn commit_state_keeps_request_made_during_the_fade() {
+        let mut state = PlayerState::Resuming;
+        commit_state(&mut state, PlayerState::Pausing, PlayerState::Paused);
+        assert_eq!(state, PlayerState::Resuming);
+    }
 }
