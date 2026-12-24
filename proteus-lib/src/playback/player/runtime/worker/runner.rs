@@ -54,7 +54,7 @@ impl LoopState {
             timer,
             buffering_done: Arc::new(AtomicBool::new(false)),
             final_duration: Arc::new(Mutex::new(None)),
-            last_meter_time: 0.0,
+            last_meter_time: start_time,
             append_timing: Arc::new(Mutex::new((Instant::now(), 0.0, 0, 0.0))),
             resuming_gate_started_at: None,
         }
@@ -237,6 +237,7 @@ mod tests {
     fn loop_state_initializes_with_start_time() {
         let state = LoopState::new(3.25);
         assert_eq!(state.start_time, 3.25);
+        assert_eq!(state.last_meter_time, 3.25);
         assert!(state.startup_fade_pending);
         assert_eq!(*state.time_chunks_passed.lock().unwrap(), 3.25);
         assert!(!state

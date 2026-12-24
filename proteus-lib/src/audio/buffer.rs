@@ -14,6 +14,7 @@ pub(crate) type TrackBufferMap = Arc<Mutex<HashMap<u16, TrackBuffer>>>;
 /// Initialize an empty track buffer map.
 ///
 /// Each track receives its own bounded ring buffer at runtime.
+#[cfg(test)]
 pub(crate) fn init_buffer_map() -> TrackBufferMap {
     let track_buffers: TrackBufferMap = Arc::new(Mutex::new(HashMap::new()));
     track_buffers

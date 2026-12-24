@@ -16,7 +16,7 @@ use symphonia::core::units::{Time, TimeBase};
 
 use super::super::super::buffer_mixer::{DecodeBackpressure, SourceKey};
 use super::super::super::decoder_events::DecodeWorkerEvent;
-use super::{decode_and_forward_packet, packet_ts_seconds, ForwardInfra, StartupLog};
+use super::{decode_and_forward_packet, packet_timing, ForwardInfra, StartupLog};
 
 /// Spawn a single demux decode worker that services multiple container track ids.
 pub(crate) fn spawn_container_decode_worker(
@@ -225,7 +225,7 @@ fn decode_container_packets(
         };
 
         let source_key = SourceKey::TrackId(track_id);
-        let packet_ts = packet_ts_seconds(
+        let timing = packet_timing(
             packet.ts(),
             time_bases.get(&track_id).copied().flatten(),
             sample_rates.get(&track_id).copied().flatten(),
@@ -238,7 +238,7 @@ fn decode_container_packets(
             &source_key,
             &infra,
             &mut log,
-            packet_ts,
+            timing,
         ) {
             break;
         }

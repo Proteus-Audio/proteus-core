@@ -5,6 +5,11 @@
 //! - `complex_fft` (feature `complex-fft`): full complex FFT using `rustfft`.
 //!
 //! Note: when both features are enabled, `real_fft` is used.
+//!
+//! Both are partitioned overlap-add convolvers with zero added latency. Input
+//! blocks may have any length: a partially filled segment is re-transformed on
+//! every call until it is full, so the output does not depend on how the input
+//! was split into blocks.
 
 #[cfg(all(feature = "complex-fft", not(feature = "real-fft")))]
 mod complex_fft {
@@ -18,13 +23,23 @@ mod complex_fft {
     /// Overlap-add convolver based on complex FFTs.
     #[derive(Clone)]
     pub struct Convolver {
+        /// FFT size used for each overlap-add block, in samples.
         pub fft_size: usize,
         ir_segments: Vec<Vec<Complex<f32>>>,
+        /// Input spectra, newest first; the front frame is the segment being filled.
         previous_frame_q: VecDeque<Vec<Complex<f32>>>,
+        /// Overlap tail from the previous segment, added to the current output.
         pub previous_tail: Vec<f32>,
-        pending_output: Vec<f32>,
+        /// Samples received so far for the segment being filled (zero-padded).
+        input_block: Vec<f32>,
+        input_fill: usize,
+        /// Contribution of all completed segments to the segment being filled.
+        history_sum: Vec<Complex<f32>>,
+        convolved: Vec<Complex<f32>>,
+        time_domain: Vec<f32>,
         fft_processor: Arc<dyn Fft<f32>>,
         ifft_processor: Arc<dyn Fft<f32>>,
+        scratch: Vec<Complex<f32>>,
     }
 
     impl Convolver {
@@ -33,69 +48,74 @@ mod complex_fft {
             let mut planner = FftPlanner::<f32>::new();
             let fft_processor = planner.plan_fft_forward(fft_size);
             let ifft_processor = planner.plan_fft_inverse(fft_size);
+            let segment_size = fft_size / 2;
+            let scratch_len = fft_processor
+                .get_inplace_scratch_len()
+                .max(ifft_processor.get_inplace_scratch_len());
 
-            let ir_segments = segment_buffer(ir_signal, fft_size, &fft_processor);
-            let segment_count = ir_segments.len();
+            let mut ir_segments: Vec<Vec<Complex<f32>>> = ir_signal
+                .chunks(segment_size)
+                .map(|chunk| {
+                    let mut segment = vec![Complex { re: 0.0, im: 0.0 }; fft_size];
+                    for (slot, sample) in segment.iter_mut().zip(chunk) {
+                        slot.re = *sample;
+                    }
+                    fft_processor.process(&mut segment);
+                    segment
+                })
+                .collect();
+            if ir_segments.is_empty() {
+                ir_segments.push(vec![Complex { re: 0.0, im: 0.0 }; fft_size]);
+            }
+            let silent_frame = vec![Complex { re: 0.0, im: 0.0 }; fft_size];
             Self {
                 fft_size,
+                previous_frame_q: vec![silent_frame.clone(); ir_segments.len()].into(),
                 ir_segments,
+                previous_tail: vec![0.0; segment_size],
+                input_block: vec![0.0; segment_size],
+                input_fill: 0,
+                history_sum: silent_frame.clone(),
+                convolved: silent_frame,
+                time_domain: vec![0.0; fft_size],
                 fft_processor,
                 ifft_processor,
-                previous_frame_q: init_previous_frame_q(segment_count, fft_size),
-                previous_tail: init_previous_tail(fft_size / 2),
-                pending_output: Vec::new(),
+                scratch: vec![Complex { re: 0.0, im: 0.0 }; scratch_len],
             }
         }
 
         /// Process a block of input samples and return the convolved output.
         ///
         /// The output length matches the input length. Internal tails are
-        /// preserved between calls.
+        /// preserved between calls, and blocks may have any length.
         pub fn process(&mut self, input_buffer: &[f32]) -> Vec<f32> {
-            let io_len = input_buffer.len();
-            let segment_size = self.fft_size / 2;
-            let input_segments = segment_buffer(input_buffer, self.fft_size, &self.fft_processor);
+            let segment_size = self.input_block.len();
+            let mut output = Vec::with_capacity(input_buffer.len());
+            let mut remaining = input_buffer;
 
-            let mut output: Vec<f32> = Vec::with_capacity(io_len);
-            let norm = self.fft_size as f32;
-
-            if !self.pending_output.is_empty() {
-                let take = io_len.min(self.pending_output.len());
-                output.extend_from_slice(&self.pending_output[..take]);
-                self.pending_output.drain(0..take);
-            }
-
-            for segment in input_segments {
-                self.previous_frame_q.push_front(segment);
-                self.previous_frame_q.pop_back();
-
-                let mut convolved = self.convolve_frame();
-                self.ifft_processor.process(&mut convolved);
-
-                let mut time_domain: Vec<f32> = Vec::with_capacity(self.fft_size);
-                for sample in convolved {
-                    time_domain.push(sample.re / norm);
+            while !remaining.is_empty() {
+                if self.input_fill == 0 {
+                    self.start_segment();
                 }
+                let start = self.input_fill;
+                let take = remaining.len().min(segment_size - start);
+                let (block, rest) = remaining.split_at(take);
+                self.input_block[start..start + take].copy_from_slice(block);
+                remaining = rest;
 
-                for i in 0..segment_size {
-                    if let Some(sample) = time_domain.get_mut(i) {
-                        *sample += self.previous_tail[i];
-                    }
-                }
+                self.convolve_current_segment();
+                output.extend(
+                    self.time_domain[start..start + take]
+                        .iter()
+                        .zip(&self.previous_tail[start..start + take])
+                        .map(|(sample, tail)| sample + tail),
+                );
 
-                self.previous_tail = time_domain[segment_size..self.fft_size].to_vec();
-                let remaining = io_len.saturating_sub(output.len());
-                if remaining == 0 {
-                    self.pending_output
-                        .extend_from_slice(&time_domain[0..segment_size]);
-                    continue;
-                }
-                if remaining >= segment_size {
-                    output.extend_from_slice(&time_domain[0..segment_size]);
-                } else {
-                    output.extend_from_slice(&time_domain[0..remaining]);
-                    self.pending_output
-                        .extend_from_slice(&time_domain[remaining..segment_size]);
+                self.input_fill += take;
+                if self.input_fill == segment_size {
+                    self.previous_tail
+                        .copy_from_slice(&self.time_domain[segment_size..]);
+                    self.input_fill = 0;
                 }
             }
 
@@ -105,26 +125,41 @@ mod complex_fft {
         /// Reset internal FFT history and tail buffers.
         pub fn clear_state(&mut self) {
             for frame in &mut self.previous_frame_q {
-                for sample in frame.iter_mut() {
-                    sample.re = 0.0;
-                    sample.im = 0.0;
-                }
+                frame.fill(Complex { re: 0.0, im: 0.0 });
             }
             self.previous_tail.fill(0.0);
-            self.pending_output.clear();
+            self.input_block.fill(0.0);
+            self.input_fill = 0;
         }
 
-        fn convolve_frame(&mut self) -> Vec<Complex<f32>> {
-            let mut convolved = vec![Complex { re: 0.0, im: 0.0 }; self.fft_size];
-
-            for i in 0..self.ir_segments.len() {
-                multiply_accumulate(
-                    &mut convolved,
-                    &self.previous_frame_q[i],
-                    &self.ir_segments[i],
-                );
+        /// Begin a new input segment, recycling the oldest spectrum buffer.
+        fn start_segment(&mut self) {
+            self.input_block.fill(0.0);
+            self.previous_frame_q.rotate_right(1);
+            self.history_sum.fill(Complex { re: 0.0, im: 0.0 });
+            for (frame, ir) in self.previous_frame_q.iter().zip(&self.ir_segments).skip(1) {
+                multiply_accumulate(&mut self.history_sum, frame, ir);
             }
-            convolved
+        }
+
+        /// Transform the current segment and leave its convolution in `time_domain`.
+        fn convolve_current_segment(&mut self) {
+            let current = &mut self.previous_frame_q[0];
+            current.fill(Complex { re: 0.0, im: 0.0 });
+            for (slot, sample) in current.iter_mut().zip(&self.input_block) {
+                slot.re = *sample;
+            }
+            self.fft_processor
+                .process_with_scratch(current, &mut self.scratch);
+
+            self.convolved.copy_from_slice(&self.history_sum);
+            multiply_accumulate(&mut self.convolved, current, &self.ir_segments[0]);
+            self.ifft_processor
+                .process_with_scratch(&mut self.convolved, &mut self.scratch);
+            let scale = 1.0 / self.fft_size as f32;
+            for (sample, bin) in self.time_domain.iter_mut().zip(&self.convolved) {
+                *sample = bin.re * scale;
+            }
         }
     }
 
@@ -136,60 +171,6 @@ mod complex_fft {
             acc_sample.re += re;
             acc_sample.im += im;
         }
-    }
-
-    /// Initialize a zeroed overlap-add tail of the given size.
-    fn init_previous_tail(size: usize) -> Vec<f32> {
-        let mut tail = Vec::new();
-        for _ in 0..size {
-            tail.push(0.0);
-        }
-        tail
-    }
-
-    /// Segment a time-domain buffer into FFT-sized spectra.
-    fn segment_buffer(
-        buffer: &[f32],
-        fft_size: usize,
-        fft_processor: &Arc<dyn Fft<f32>>,
-    ) -> Vec<Vec<Complex<f32>>> {
-        let mut segments = Vec::new();
-        let segment_size = fft_size / 2;
-
-        let mut index = 0;
-        while index < buffer.len() {
-            let mut new_segment: Vec<Complex<f32>> = Vec::new();
-            for i in index..index + segment_size {
-                match buffer.get(i) {
-                    Some(sample) => new_segment.push(Complex {
-                        re: *sample,
-                        im: 0.0,
-                    }),
-                    None => continue,
-                }
-            }
-            while new_segment.len() < fft_size {
-                new_segment.push(Complex { re: 0.0, im: 0.0 });
-            }
-            fft_processor.process(&mut new_segment);
-            segments.push(new_segment);
-            index += segment_size;
-        }
-
-        segments
-    }
-
-    /// Build a queue of empty spectrum frames for overlap-add history.
-    fn init_previous_frame_q(segment_count: usize, fft_size: usize) -> VecDeque<Vec<Complex<f32>>> {
-        let mut q = VecDeque::new();
-        for _ in 0..segment_count {
-            let mut empty = Vec::new();
-            for _ in 0..fft_size {
-                empty.push(Complex { re: 0.0, im: 0.0 });
-            }
-            q.push_back(empty);
-        }
-        q
     }
 }
 
@@ -207,12 +188,21 @@ mod real_fft {
         /// FFT size used for each overlap-add block, in samples.
         pub fft_size: usize,
         ir_segments: Vec<Vec<Complex<f32>>>,
+        /// Input spectra, newest first; the front frame is the segment being filled.
         previous_frame_q: VecDeque<Vec<Complex<f32>>>,
-        /// Overlap tail from the previous block, added to the current output.
+        /// Overlap tail from the previous segment, added to the current output.
         pub previous_tail: Vec<f32>,
-        pending_output: Vec<f32>,
+        /// Samples received so far for the segment being filled (zero-padded).
+        input_block: Vec<f32>,
+        input_fill: usize,
+        /// Contribution of all completed segments to the segment being filled.
+        history_sum: Vec<Complex<f32>>,
+        convolved: Vec<Complex<f32>>,
+        time_domain: Vec<f32>,
+        time_input: Vec<f32>,
         r2c: Arc<dyn RealToComplex<f32>>,
         c2r: Arc<dyn ComplexToReal<f32>>,
+        scratch: Vec<Complex<f32>>,
     }
 
     impl Convolver {
@@ -222,81 +212,74 @@ mod real_fft {
             let r2c = planner.plan_fft_forward(fft_size);
             let c2r = planner.plan_fft_inverse(fft_size);
             let spectrum_len = (fft_size / 2) + 1;
+            let segment_size = fft_size / 2;
+            let scratch_len = r2c.get_scratch_len().max(c2r.get_scratch_len());
 
-            let ir_segments = segment_buffer(ir_signal, fft_size, &r2c, spectrum_len);
-            let segment_count = ir_segments.len();
+            let mut ir_segments: Vec<Vec<Complex<f32>>> = ir_signal
+                .chunks(segment_size)
+                .map(|chunk| {
+                    let mut time_domain = vec![0.0_f32; fft_size];
+                    time_domain[..chunk.len()].copy_from_slice(chunk);
+                    let mut spectrum = vec![Complex { re: 0.0, im: 0.0 }; spectrum_len];
+                    if let Err(err) = r2c.process(&mut time_domain, &mut spectrum) {
+                        error!("real FFT failed while segmenting impulse response: {}", err);
+                    }
+                    spectrum
+                })
+                .collect();
+            let silent_frame = vec![Complex { re: 0.0, im: 0.0 }; spectrum_len];
+            if ir_segments.is_empty() {
+                ir_segments.push(silent_frame.clone());
+            }
             Self {
                 fft_size,
+                previous_frame_q: vec![silent_frame.clone(); ir_segments.len()].into(),
                 ir_segments,
+                previous_tail: vec![0.0; segment_size],
+                input_block: vec![0.0; segment_size],
+                input_fill: 0,
+                history_sum: silent_frame.clone(),
+                convolved: silent_frame,
+                time_domain: vec![0.0; fft_size],
+                time_input: vec![0.0; fft_size],
                 r2c,
                 c2r,
-                previous_frame_q: init_previous_frame_q(segment_count, spectrum_len),
-                previous_tail: init_previous_tail(fft_size / 2),
-                pending_output: Vec::new(),
+                scratch: vec![Complex { re: 0.0, im: 0.0 }; scratch_len],
             }
         }
 
         /// Process a block of input samples and return the convolved output.
         ///
         /// The output length matches the input length. Internal tails are
-        /// preserved between calls.
+        /// preserved between calls, and blocks may have any length.
         pub fn process(&mut self, input_buffer: &[f32]) -> Vec<f32> {
-            let io_len = input_buffer.len();
-            let segment_size = self.fft_size / 2;
-            let spectrum_len = self.ir_segments.first().map(|seg| seg.len()).unwrap_or(0);
-            let input_segments =
-                segment_buffer(input_buffer, self.fft_size, &self.r2c, spectrum_len);
+            let segment_size = self.input_block.len();
+            let mut output = Vec::with_capacity(input_buffer.len());
+            let mut remaining = input_buffer;
 
-            let mut output: Vec<f32> = Vec::with_capacity(io_len);
-            let norm = self.fft_size as f32;
-            let spectrum_len = self.ir_segments.first().map(|seg| seg.len()).unwrap_or(0);
-
-            if !self.pending_output.is_empty() {
-                let take = io_len.min(self.pending_output.len());
-                output.extend_from_slice(&self.pending_output[..take]);
-                self.pending_output.drain(0..take);
-            }
-
-            for segment in input_segments {
-                self.previous_frame_q.push_front(segment);
-                self.previous_frame_q.pop_back();
-
-                let mut convolved = vec![Complex { re: 0.0, im: 0.0 }; spectrum_len];
-                for (prev, ir) in self.previous_frame_q.iter().zip(self.ir_segments.iter()) {
-                    multiply_accumulate(&mut convolved, prev, ir);
+            while !remaining.is_empty() {
+                if self.input_fill == 0 {
+                    self.start_segment();
                 }
+                let start = self.input_fill;
+                let take = remaining.len().min(segment_size - start);
+                let (block, rest) = remaining.split_at(take);
+                self.input_block[start..start + take].copy_from_slice(block);
+                remaining = rest;
 
-                let mut time_domain = vec![0.0_f32; self.fft_size];
-                if let Err(err) = self.c2r.process(&mut convolved, &mut time_domain) {
-                    error!("real IFFT failed in convolver process: {}", err);
-                    continue;
-                }
+                self.convolve_current_segment();
+                output.extend(
+                    self.time_domain[start..start + take]
+                        .iter()
+                        .zip(&self.previous_tail[start..start + take])
+                        .map(|(sample, tail)| sample + tail),
+                );
 
-                for sample in &mut time_domain {
-                    *sample /= norm;
-                }
-
-                for (sample, tail) in time_domain
-                    .iter_mut()
-                    .take(segment_size)
-                    .zip(self.previous_tail.iter().take(segment_size))
-                {
-                    *sample += *tail;
-                }
-
-                self.previous_tail = time_domain[segment_size..self.fft_size].to_vec();
-                let remaining = io_len.saturating_sub(output.len());
-                if remaining == 0 {
-                    self.pending_output
-                        .extend_from_slice(&time_domain[0..segment_size]);
-                    continue;
-                }
-                if remaining >= segment_size {
-                    output.extend_from_slice(&time_domain[0..segment_size]);
-                } else {
-                    output.extend_from_slice(&time_domain[0..remaining]);
-                    self.pending_output
-                        .extend_from_slice(&time_domain[remaining..segment_size]);
+                self.input_fill += take;
+                if self.input_fill == segment_size {
+                    self.previous_tail
+                        .copy_from_slice(&self.time_domain[segment_size..]);
+                    self.input_fill = 0;
                 }
             }
 
@@ -306,16 +289,57 @@ mod real_fft {
         /// Reset internal FFT history and tail buffers.
         pub fn clear_state(&mut self) {
             for frame in &mut self.previous_frame_q {
-                for sample in frame.iter_mut() {
-                    sample.re = 0.0;
-                    sample.im = 0.0;
-                }
+                frame.fill(Complex { re: 0.0, im: 0.0 });
             }
             self.previous_tail.fill(0.0);
-            self.pending_output.clear();
+            self.input_block.fill(0.0);
+            self.input_fill = 0;
+        }
+
+        /// Begin a new input segment, recycling the oldest spectrum buffer.
+        fn start_segment(&mut self) {
+            self.input_block.fill(0.0);
+            self.previous_frame_q.rotate_right(1);
+            self.history_sum.fill(Complex { re: 0.0, im: 0.0 });
+            for (frame, ir) in self.previous_frame_q.iter().zip(&self.ir_segments).skip(1) {
+                multiply_accumulate(&mut self.history_sum, frame, ir);
+            }
+        }
+
+        /// Transform the current segment and leave its convolution in `time_domain`.
+        fn convolve_current_segment(&mut self) {
+            let segment_size = self.input_block.len();
+            self.time_input[..segment_size].copy_from_slice(&self.input_block);
+            self.time_input[segment_size..].fill(0.0);
+            let current = &mut self.previous_frame_q[0];
+            if let Err(err) =
+                self.r2c
+                    .process_with_scratch(&mut self.time_input, current, &mut self.scratch)
+            {
+                error!("real FFT failed in convolver process: {}", err);
+                self.time_domain.fill(0.0);
+                return;
+            }
+
+            self.convolved.copy_from_slice(&self.history_sum);
+            multiply_accumulate(&mut self.convolved, current, &self.ir_segments[0]);
+            if let Err(err) = self.c2r.process_with_scratch(
+                &mut self.convolved,
+                &mut self.time_domain,
+                &mut self.scratch,
+            ) {
+                error!("real IFFT failed in convolver process: {}", err);
+                self.time_domain.fill(0.0);
+                return;
+            }
+            let scale = 1.0 / self.fft_size as f32;
+            for sample in &mut self.time_domain {
+                *sample *= scale;
+            }
         }
     }
 
+    /// In-place complex multiply-accumulate: `acc += lhs * rhs`.
     fn multiply_accumulate(acc: &mut [Complex<f32>], lhs: &[Complex<f32>], rhs: &[Complex<f32>]) {
         for ((acc_sample, lhs_sample), rhs_sample) in acc.iter_mut().zip(lhs).zip(rhs) {
             let re = (lhs_sample.re * rhs_sample.re) - (lhs_sample.im * rhs_sample.im);
@@ -323,50 +347,6 @@ mod real_fft {
             acc_sample.re += re;
             acc_sample.im += im;
         }
-    }
-
-    fn init_previous_tail(size: usize) -> Vec<f32> {
-        vec![0.0; size]
-    }
-
-    fn segment_buffer(
-        buffer: &[f32],
-        fft_size: usize,
-        r2c: &Arc<dyn RealToComplex<f32>>,
-        spectrum_len: usize,
-    ) -> Vec<Vec<Complex<f32>>> {
-        let mut segments = Vec::new();
-        let segment_size = fft_size / 2;
-
-        let mut index = 0;
-        while index < buffer.len() {
-            let mut time_domain = vec![0.0_f32; fft_size];
-            for (offset, sample) in buffer.iter().skip(index).take(segment_size).enumerate() {
-                time_domain[offset] = *sample;
-            }
-
-            let mut spectrum = vec![Complex { re: 0.0, im: 0.0 }; spectrum_len];
-            if let Err(err) = r2c.process(&mut time_domain, &mut spectrum) {
-                error!("real FFT failed while segmenting buffer: {}", err);
-                index += segment_size;
-                continue;
-            }
-            segments.push(spectrum);
-            index += segment_size;
-        }
-
-        segments
-    }
-
-    fn init_previous_frame_q(
-        segment_count: usize,
-        spectrum_len: usize,
-    ) -> VecDeque<Vec<Complex<f32>>> {
-        let mut q = VecDeque::new();
-        for _ in 0..segment_count {
-            q.push_back(vec![Complex { re: 0.0, im: 0.0 }; spectrum_len]);
-        }
-        q
     }
 }
 
@@ -397,5 +377,47 @@ mod tests {
             .previous_tail
             .iter()
             .all(|sample| sample.abs() < 1e-9));
+    }
+
+    fn direct_convolution(input: &[f32], ir: &[f32]) -> Vec<f32> {
+        (0..input.len())
+            .map(|n| {
+                ir.iter()
+                    .enumerate()
+                    .take(n + 1)
+                    .map(|(k, gain)| gain * input[n - k])
+                    .sum()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn convolver_output_does_not_depend_on_block_sizes() {
+        let ir: Vec<f32> = (0..100).map(|i| 0.9_f32.powi(i)).collect();
+        let input: Vec<f32> = (0..500).map(|i| ((i * 37) % 19) as f32 / 19.0).collect();
+        let expected = direct_convolution(&input, &ir);
+
+        for block_sizes in [&[32_usize][..], &[7], &[500], &[5, 32, 1, 50, 64]] {
+            let mut convolver = Convolver::new(&ir, 64);
+            let mut output = Vec::new();
+            let mut sizes = block_sizes.iter().cycle();
+            while output.len() < input.len() {
+                let end = (output.len() + sizes.next().unwrap()).min(input.len());
+                let block = convolver.process(&input[output.len()..end]);
+                output.extend(block);
+            }
+            for (index, (actual, expected)) in output.iter().zip(&expected).enumerate() {
+                assert!(
+                    (actual - expected).abs() < 1e-4,
+                    "blocks {block_sizes:?}: sample {index} was {actual}, expected {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn convolver_with_empty_impulse_response_is_silent() {
+        let mut convolver = Convolver::new(&[], 64);
+        assert_eq!(convolver.process(&[1.0; 40]), vec![0.0; 40]);
     }
 }

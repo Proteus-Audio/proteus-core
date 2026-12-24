@@ -33,8 +33,9 @@ impl BufferMixer {
     }
 
     fn min_ready_samples(&mut self) -> usize {
-        let track_instances = self.track_instances.clone();
-        track_instances
+        // Move the index table out while instances are borrowed mutably.
+        let track_instances = std::mem::take(&mut self.track_instances);
+        let min_ready = track_instances
             .iter()
             .map(|track_indices| {
                 track_indices
@@ -44,7 +45,9 @@ impl BufferMixer {
                     .unwrap_or(usize::MAX)
             })
             .min()
-            .unwrap_or(0)
+            .unwrap_or(0);
+        self.track_instances = track_instances;
+        min_ready
     }
 
     fn instance_available_samples(&mut self, instance_index: usize) -> usize {
@@ -80,7 +83,7 @@ impl BufferMixer {
 
     fn mix_tracks(&mut self, to_consume: usize) -> Vec<Vec<f32>> {
         let mut logical_tracks = Vec::with_capacity(self.track_instances.len());
-        let track_instances = self.track_instances.clone();
+        let track_instances = std::mem::take(&mut self.track_instances);
 
         for (track_index, instance_indices) in track_instances.iter().enumerate() {
             #[cfg(feature = "buffer-map")]
@@ -104,6 +107,7 @@ impl BufferMixer {
             apply_track_gain_pan(&mut track_buffer, level, pan, self.channels);
             logical_tracks.push(track_buffer);
         }
+        self.track_instances = track_instances;
 
         logical_tracks
     }
@@ -123,15 +127,11 @@ impl BufferMixer {
 
         #[cfg(feature = "buffer-map")]
         let mut logging = BufferLog::new(track_buffer.len());
-        let mut popped_samples = 0usize;
-        for sample in track_buffer.iter_mut() {
-            if let Some(value) = instance.buffer.pop_front() {
-                popped_samples = popped_samples.saturating_add(1);
-                #[cfg(feature = "buffer-map")]
-                logging.observe(value);
-                *sample += value;
-            }
-        }
+        let popped_samples = instance.buffer.mix_into(
+            track_buffer,
+            #[cfg(feature = "buffer-map")]
+            |value| logging.observe(value),
+        );
 
         self.decode_backpressure
             .on_samples_popped(instance_index, popped_samples);

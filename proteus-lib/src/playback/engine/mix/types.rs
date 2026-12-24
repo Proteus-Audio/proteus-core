@@ -104,6 +104,18 @@ pub(super) struct ActiveInlineTransition {
     pub(super) remaining_samples: usize,
 }
 
+impl ActiveInlineTransition {
+    /// Gain of the new chain for one interleaved sample of the current chunk.
+    pub(super) fn new_chain_mix(&self, sample_index: usize, channels: usize) -> f32 {
+        if self.total_samples == 0 {
+            return 1.0;
+        }
+        let done = self.total_samples.saturating_sub(self.remaining_samples);
+        let frame_start = sample_index - (sample_index % channels.max(1));
+        ((done + frame_start) as f32 / self.total_samples as f32).clamp(0.0, 1.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::ActiveInlineTransition;
@@ -120,5 +132,20 @@ mod tests {
         assert_eq!(transition.remaining_samples, 128);
         assert!(transition.old_effects.is_empty());
         assert!(transition.new_effects.is_empty());
+    }
+
+    #[test]
+    fn new_chain_mix_ramps_within_a_single_chunk() {
+        let transition = ActiveInlineTransition {
+            old_effects: Vec::new(),
+            new_effects: Vec::new(),
+            total_samples: 8,
+            remaining_samples: 8,
+        };
+        let mix: Vec<f32> = (0..10).map(|i| transition.new_chain_mix(i, 2)).collect();
+        assert_eq!(
+            mix,
+            vec![0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0]
+        );
     }
 }
