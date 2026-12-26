@@ -47,7 +47,7 @@ impl Player {
         finished_tracks.clear();
         drop(finished_tracks);
 
-        self.abort = Arc::new(AtomicBool::new(false));
+        let abort = self.abort.begin_run();
         // Release: publish the true state to any Acquire load on the worker thread.
         self.playback_thread_exists.store(true, Ordering::Release);
         let playback_id = self.playback_id.fetch_add(1, Ordering::SeqCst) + 1;
@@ -87,7 +87,7 @@ impl Player {
             }
         }
 
-        let context = self.build_thread_context(output_mixer);
+        let context = self.build_thread_context(output_mixer, abort);
         let handle = thread::spawn(move || run_playback_thread(context, playback_id, ts));
         *self.lock_playback_thread_handle_invariant() = Some(handle);
         if let Some(elapsed_ms) = trace_elapsed(trace_ms, now_ms()) {
@@ -103,10 +103,10 @@ impl Player {
         }
     }
 
-    fn build_thread_context(&self, output_mixer: Mixer) -> ThreadContext {
+    fn build_thread_context(&self, output_mixer: Mixer, abort: Arc<AtomicBool>) -> ThreadContext {
         ThreadContext {
             play_state: self.state.clone(),
-            abort: self.abort.clone(),
+            abort,
             playback_thread_exists: self.playback_thread_exists.clone(),
             playback_id_atomic: self.playback_id.clone(),
             time_passed: self.ts.clone(),

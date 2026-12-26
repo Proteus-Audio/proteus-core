@@ -65,6 +65,15 @@ impl PathsTrack {
             shuffle_points: Vec::new(),
         }
     }
+
+    /// Number of playback slots this track occupies; zero when nothing can play.
+    pub(crate) fn slot_span(&self) -> usize {
+        if self.file_paths.is_empty() {
+            0
+        } else {
+            self.selections_count as usize
+        }
+    }
 }
 
 /// Slot identity within the schedule layout.

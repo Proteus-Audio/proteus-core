@@ -2,12 +2,13 @@
 
 use std::collections::HashMap;
 
-use crate::container::play_settings::PlaySettingsFile;
+use crate::container::play_settings::{PlaySettingsFile, SettingsTrack};
 
 use super::helpers::*;
 use super::schedule::seconds_to_ms;
 use super::types::{
-    RuntimeInstancePlan, SegmentRange, ShuffleScheduleEntry, ShuffleSource, SlotPlacement,
+    PathsTrack, RuntimeInstancePlan, SegmentRange, ShuffleScheduleEntry, ShuffleSource,
+    SlotPlacement,
 };
 use super::{versioned_tracks, Prot, ProtSource};
 
@@ -86,7 +87,7 @@ impl Prot {
         if let ProtSource::Paths { file_paths, .. } = &self.source {
             let mut slot_index: u16 = 0;
             for track in file_paths {
-                let selections = track.selections_count.max(1);
+                let selections = track.slot_span();
                 for _ in 0..selections {
                     settings.insert(slot_index, (track.level, track.pan));
                     slot_index = slot_index.saturating_add(1);
@@ -100,7 +101,7 @@ impl Prot {
         if let Some(tracks) = tracks {
             let mut slot_index: u16 = 0;
             for track in tracks {
-                let selections = track.selections_count.max(1);
+                let selections = track.slot_span();
                 for _ in 0..selections {
                     settings.insert(slot_index, (track.level, track.pan));
                     slot_index = slot_index.saturating_add(1);
@@ -167,17 +168,8 @@ impl Prot {
         if let ProtSource::Paths { file_paths, .. } = &self.source {
             return file_paths
                 .iter()
-                .filter_map(|track| {
-                    if track.file_paths.is_empty() {
-                        return None;
-                    }
-                    let span = track.selections_count as usize;
-                    if span == 0 {
-                        None
-                    } else {
-                        Some(span)
-                    }
-                })
+                .map(PathsTrack::slot_span)
+                .filter(|span| *span > 0)
                 .collect();
         }
 
@@ -186,17 +178,8 @@ impl Prot {
                 versioned_tracks(play_settings)
                     .unwrap_or(&[])
                     .iter()
-                    .filter_map(|track| {
-                        if track.ids.is_empty() {
-                            return None;
-                        }
-                        let span = track.selections_count as usize;
-                        if span == 0 {
-                            None
-                        } else {
-                            Some(span)
-                        }
-                    })
+                    .map(SettingsTrack::slot_span)
+                    .filter(|span| *span > 0)
                     .collect()
             }
             Some(PlaySettingsFile::Legacy(file)) => file
@@ -204,7 +187,9 @@ impl Prot {
                 .inner()
                 .tracks
                 .iter()
-                .filter(|track| track.starting_index.is_some() && track.length.is_some())
+                .filter(|track| {
+                    track.starting_index.is_some() && track.length.is_some_and(|length| length > 0)
+                })
                 .map(|_| 1usize)
                 .collect(),
             _ => Vec::new(),

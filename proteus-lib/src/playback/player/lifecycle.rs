@@ -24,6 +24,8 @@ impl Player {
         self.worker_notify.notify();
 
         while !self.thread_finished() {
+            // Re-signal in case another clone started a new run meanwhile.
+            self.abort.store(true, Ordering::SeqCst);
             thread::sleep(Duration::from_millis(10));
         }
         self.join_playback_thread();

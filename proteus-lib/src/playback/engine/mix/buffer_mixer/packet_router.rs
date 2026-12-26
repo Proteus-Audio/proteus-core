@@ -299,7 +299,7 @@ impl BufferMixer {
     pub(crate) fn signal_finish(&mut self, source_key: &SourceKey) {
         let eof_ms = samples_to_ms(self.consumed_samples, self.sample_rate, self.channels);
         for (instance_index, instance) in self.instances.iter_mut().enumerate() {
-            if SourceKey::from(&instance.meta.source_key) != *source_key {
+            if !source_key.matches(&instance.meta.source_key) {
                 continue;
             }
             if !instance.finished {
@@ -329,7 +329,7 @@ fn route_packet_to_instance(
     params: &MixerParams,
     route: InstanceRouteCtx<'_>,
 ) -> SectionWriteResult {
-    if instance.finished || SourceKey::from(&instance.meta.source_key) != *packet.source {
+    if instance.finished || !packet.source.matches(&instance.meta.source_key) {
         return SectionWriteResult::default();
     }
 
@@ -349,7 +349,8 @@ fn route_packet_to_instance(
         params.channels,
         &instance.meta.active_windows,
     );
-    let cover_transition = params.crossfade_ms * params.sample_rate as usize / 1000;
+    let cover_transition =
+        crossfade_samples(params.crossfade_ms, params.sample_rate, params.channels);
     let cover = map_cover(&overlap, packet.samples.len(), Some(cover_transition));
 
     debug!(
@@ -384,6 +385,12 @@ fn route_packet_to_instance(
     write_result
 }
 
+/// Crossfade length in samples, rounded down so each half covers whole frames.
+fn crossfade_samples(crossfade_ms: usize, sample_rate: u32, channels: usize) -> usize {
+    let samples = crossfade_ms * sample_rate as usize / 1000;
+    samples - samples % (2 * channels.max(1))
+}
+
 fn finish_instance_if_past_window(
     instance_index: usize,
     instance: &mut BufferInstance,
@@ -401,4 +408,23 @@ fn finish_instance_if_past_window(
     instance.finished = true;
     decode_backpressure.on_finished(instance_index);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::crossfade_samples;
+
+    #[test]
+    fn crossfade_samples_keeps_common_rates_unchanged() {
+        assert_eq!(crossfade_samples(2, 44_100, 2), 88);
+        assert_eq!(crossfade_samples(2, 48_000, 2), 96);
+    }
+
+    #[test]
+    fn crossfade_samples_is_frame_aligned_for_unusual_rates() {
+        // 37.8 kHz gives 75 samples, which `map_cover` rejects as odd.
+        assert_eq!(crossfade_samples(2, 37_800, 2), 72);
+        assert_eq!(crossfade_samples(2, 11_025, 2), 20);
+        assert_eq!(crossfade_samples(2, 37_800, 1), 74);
+    }
 }

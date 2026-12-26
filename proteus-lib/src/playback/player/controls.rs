@@ -28,7 +28,7 @@ impl Player {
         drop(timestamp);
 
         self.request_effects_reset();
-        self.clear_inline_effects_update();
+        self.commit_inline_effects_update();
         self.stop_and_join_playback_thread();
         self.initialize_thread(Some(ts));
 
@@ -126,7 +126,7 @@ impl Player {
             self.fade_current_sink_out(seek_fade_out_ms);
         }
         self.request_effects_reset();
-        self.clear_inline_effects_update();
+        self.commit_inline_effects_update();
 
         self.stop_and_join_playback_thread();
         self.initialize_thread(Some(ts));
@@ -180,8 +180,10 @@ impl Player {
         drop(prot);
 
         self.request_effects_reset();
-        self.clear_inline_effects_update();
+        self.commit_inline_effects_update();
         if self.thread_finished() {
+            let duration = *self.lock_prot_invariant().get_duration();
+            *self.lock_duration_recoverable() = duration;
             return;
         }
 

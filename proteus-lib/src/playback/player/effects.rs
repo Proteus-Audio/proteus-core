@@ -51,23 +51,14 @@ impl Player {
 
     /// Enable or disable supported reverb effects in the active chain.
     ///
-    /// The toggle is applied to convolution and delay-reverb instances when
-    /// present. The update is queued for the mix thread and also applied to the
+    /// The toggle is applied to every convolution, delay, and diffusion reverb
+    /// in the chain. The update is queued for the mix thread and also applied to the
     /// shared chain so that control-path reads reflect the new value.
     pub fn set_reverb_enabled(&self, enabled: bool) {
         self.push_effect_settings_command(EffectSettingsCommand::SetReverbEnabled(enabled));
         let mut effects = self.lock_effects_recoverable();
-        if let Some(effect) = effects
-            .iter_mut()
-            .find_map(|effect| effect.as_convolution_reverb_mut())
-        {
-            effect.enabled = enabled;
-        }
-        if let Some(effect) = effects
-            .iter_mut()
-            .find_map(|effect| effect.as_delay_reverb_mut())
-        {
-            effect.enabled = enabled;
+        for effect in effects.iter_mut().filter(|effect| is_reverb(effect)) {
+            set_effect_enabled_shared(effect, enabled);
         }
     }
 
@@ -79,23 +70,8 @@ impl Player {
     pub fn set_reverb_mix(&self, dry_wet: f32) {
         self.push_effect_settings_command(EffectSettingsCommand::SetReverbMix(dry_wet));
         let mut effects = self.lock_effects_recoverable();
-        if let Some(effect) = effects
-            .iter_mut()
-            .find_map(|effect| effect.as_convolution_reverb_mut())
-        {
-            effect.dry_wet = dry_wet.clamp(0.0, 1.0);
-        }
-        if let Some(effect) = effects
-            .iter_mut()
-            .find_map(|effect| effect.as_delay_reverb_mut())
-        {
-            effect.mix = dry_wet.clamp(0.0, 1.0);
-        }
-        if let Some(effect) = effects
-            .iter_mut()
-            .find_map(|effect| effect.as_diffusion_reverb_mut())
-        {
-            effect.mix = dry_wet.clamp(0.0, 1.0);
+        for effect in effects.iter_mut() {
+            apply_effect_parameter_shared(effect, EffectParameter::ReverbMix(dry_wet));
         }
     }
 
@@ -156,6 +132,7 @@ impl Player {
     /// * `effects` - New ordered list of effects to apply.
     pub fn set_effects(&mut self, effects: Vec<AudioEffect>) {
         self.clear_inline_effects_update();
+        self.clear_effect_settings_commands();
         self.replace_effects_chain(effects);
         self.request_effects_reset();
 
@@ -179,6 +156,7 @@ impl Player {
     /// * `effects` - New ordered list of effects to apply.
     pub fn set_effects_inline(&self, effects: Vec<AudioEffect>) {
         if self.thread_finished() {
+            self.clear_effect_settings_commands();
             self.replace_effects_chain(effects);
             return;
         }
@@ -241,6 +219,24 @@ impl Player {
         pending.take();
     }
 
+    /// Drop queued settings commands that target a chain being replaced.
+    fn clear_effect_settings_commands(&self) {
+        self.lock_effect_settings_commands_recoverable().clear();
+    }
+
+    /// Adopt a pending inline chain immediately instead of waiting for the mixer.
+    ///
+    /// Used before the runtime is rebuilt, when the mix thread that would have
+    /// consumed the update is about to go away.
+    pub(super) fn commit_inline_effects_update(&self) {
+        // Hold the pending lock while replacing the chain so this cannot
+        // interleave with the mix thread adopting the same update.
+        let mut pending = self.lock_inline_effects_update_recoverable();
+        if let Some(update) = pending.take() {
+            self.replace_effects_chain(update.effects);
+        }
+    }
+
     /// Update a single parameter on the effect at `index` in the chain.
     ///
     /// The update is queued for the mix thread and also applied to the shared
@@ -255,18 +251,18 @@ impl Player {
     ///
     /// `false` if `index` is out of range, `true` otherwise.
     pub fn set_effect_parameter(&self, index: usize, param: EffectParameter) -> bool {
-        let effects = self.lock_effects_recoverable();
-        if index >= effects.len() {
-            return false;
+        {
+            let mut effects = self.lock_effects_recoverable();
+            let Some(effect) = effects.get_mut(index) else {
+                return false;
+            };
+            // Mirror the update on the shared chain for UI reads.
+            apply_effect_parameter_shared(effect, param.clone());
         }
-        drop(effects);
         self.push_effect_settings_command(EffectSettingsCommand::SetEffectParameter {
             effect_index: index,
-            parameter: param.clone(),
+            parameter: param,
         });
-        // Mirror the update on the shared chain for UI reads.
-        let mut effects = self.lock_effects_recoverable();
-        apply_effect_parameter_shared(&mut effects[index], param);
         true
     }
 
@@ -284,17 +280,17 @@ impl Player {
     ///
     /// `false` if `index` is out of range, `true` otherwise.
     pub fn set_effect_enabled(&self, index: usize, enabled: bool) -> bool {
-        let effects = self.lock_effects_recoverable();
-        if index >= effects.len() {
-            return false;
+        {
+            let mut effects = self.lock_effects_recoverable();
+            let Some(effect) = effects.get_mut(index) else {
+                return false;
+            };
+            set_effect_enabled_shared(effect, enabled);
         }
-        drop(effects);
         self.push_effect_settings_command(EffectSettingsCommand::SetEffectEnabled {
             effect_index: index,
             enabled,
         });
-        let mut effects = self.lock_effects_recoverable();
-        set_effect_enabled_shared(&mut effects[index], enabled);
         true
     }
 
@@ -309,6 +305,15 @@ impl Player {
             .set_level_layout_zeroed(effect_count, self.info.channels as usize);
         self.effect_meter.set_spectral_layout_zeroed(effect_count);
     }
+}
+
+fn is_reverb(effect: &AudioEffect) -> bool {
+    matches!(
+        effect,
+        AudioEffect::ConvolutionReverb(_)
+            | AudioEffect::DelayReverb(_)
+            | AudioEffect::DiffusionReverb(_)
+    )
 }
 
 fn apply_effect_parameter_shared(effect: &mut AudioEffect, param: EffectParameter) {
@@ -438,8 +443,10 @@ fn linear_to_dbfs(value: f32) -> f32 {
 mod tests {
     use super::linear_to_dbfs;
     use crate::container::prot::PathsTrack;
-    use crate::dsp::effects::{AudioEffect, DelayReverbEffect, GainEffect, PanEffect};
-    use crate::playback::engine::{EffectParameter, EffectSettingsCommand};
+    use crate::dsp::effects::{
+        AudioEffect, DelayReverbEffect, DiffusionReverbEffect, GainEffect, PanEffect,
+    };
+    use crate::playback::engine::{EffectParameter, EffectSettingsCommand, InlineEffectsUpdate};
     use crate::playback::player::{Player, PlayerState};
     use std::sync::atomic::Ordering;
 
@@ -452,6 +459,51 @@ mod tests {
     #[test]
     fn unity_linear_maps_to_zero_dbfs() {
         assert_eq!(linear_to_dbfs(1.0), 0.0);
+    }
+
+    fn gain_chain(gain: f32) -> Vec<AudioEffect> {
+        let mut effect = GainEffect::default();
+        effect.settings.gain = gain;
+        vec![AudioEffect::Gain(effect)]
+    }
+
+    #[test]
+    fn replacing_the_chain_drops_commands_for_the_old_one() {
+        let mut player = test_player(gain_chain(1.0));
+        assert!(player.set_effect_parameter(0, EffectParameter::Gain(0.1)));
+
+        player.set_effects(gain_chain(0.8));
+
+        assert!(player
+            .lock_effect_settings_commands_recoverable()
+            .is_empty());
+    }
+
+    #[test]
+    fn pending_inline_chain_survives_a_runtime_rebuild() {
+        let player = test_player(gain_chain(1.0));
+        *player.lock_inline_effects_update_recoverable() =
+            Some(InlineEffectsUpdate::new(gain_chain(0.3), 25.0));
+
+        player.commit_inline_effects_update();
+
+        assert!(player.lock_inline_effects_update_recoverable().is_none());
+        let effects = player.lock_effects_recoverable();
+        match &effects[0] {
+            AudioEffect::Gain(effect) => assert_eq!(effect.settings.gain, 0.3),
+            _ => panic!("expected gain effect"),
+        }
+    }
+
+    #[test]
+    fn set_reverb_enabled_updates_every_reverb_type() {
+        let player = test_player(vec![AudioEffect::DiffusionReverb(
+            DiffusionReverbEffect::default(),
+        )]);
+        for enabled in [true, false] {
+            player.set_reverb_enabled(enabled);
+            assert_eq!(player.get_reverb_settings().enabled, enabled);
+        }
     }
 
     #[test]

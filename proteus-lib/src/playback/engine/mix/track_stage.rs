@@ -19,13 +19,15 @@ pub(crate) fn apply_track_gain_pan(samples: &mut [f32], level: f32, pan: f32, ch
     let left = if pan > 0.0 { 1.0 - pan } else { 1.0 };
     let right = if pan < 0.0 { 1.0 + pan } else { 1.0 };
 
-    for (sample_index, sample) in samples.iter_mut().enumerate() {
-        let lane_gain = match sample_index % channels {
-            0 => left,
-            1 => right,
-            _ => 1.0,
-        };
-        *sample *= level * lane_gain;
+    let (left, right) = (level * left, level * right);
+    for frame in samples.chunks_mut(channels) {
+        for (channel, sample) in frame.iter_mut().enumerate() {
+            *sample *= match channel {
+                0 => left,
+                1 => right,
+                _ => level,
+            };
+        }
     }
 }
 

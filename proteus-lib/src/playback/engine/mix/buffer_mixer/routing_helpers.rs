@@ -19,6 +19,17 @@ pub(crate) enum SourceKey {
     FilePath(String),
 }
 
+impl SourceKey {
+    /// True when this key identifies `source`, without allocating a new key.
+    pub(super) fn matches(&self, source: &ShuffleSource) -> bool {
+        match (self, source) {
+            (Self::TrackId(key), ShuffleSource::TrackId(track_id)) => key == track_id,
+            (Self::FilePath(key), ShuffleSource::FilePath(path)) => key == path,
+            _ => false,
+        }
+    }
+}
+
 impl From<&ShuffleSource> for SourceKey {
     /// Convert a runtime shuffle source into a decode-worker source key.
     fn from(value: &ShuffleSource) -> Self {
@@ -224,6 +235,15 @@ pub(super) fn log_buffer(instance: &BufferInstance, map: Vec<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_key_matches_only_its_own_source() {
+        let path = ShuffleSource::FilePath("a.wav".to_string());
+        assert!(SourceKey::FilePath("a.wav".to_string()).matches(&path));
+        assert!(!SourceKey::FilePath("b.wav".to_string()).matches(&path));
+        assert!(!SourceKey::TrackId(1).matches(&path));
+        assert!(SourceKey::TrackId(1).matches(&ShuffleSource::TrackId(1)));
+    }
     use crate::container::prot::ActiveWindow;
 
     #[test]

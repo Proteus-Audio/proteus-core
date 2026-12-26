@@ -8,6 +8,7 @@
 //! - `settings`: runtime tuning and debug surface.
 //! - `runtime`: internal playback thread bootstrap and worker loop.
 
+mod abort;
 mod builder;
 mod controls;
 mod effects;
@@ -38,6 +39,7 @@ use crate::{
     },
 };
 
+use self::abort::AbortSignal;
 use self::notify::WorkerNotify;
 
 /// High-level playback state for the player.
@@ -153,7 +155,7 @@ pub struct Player {
     /// Current playback position in seconds, updated by the playback thread.
     ts: Arc<Mutex<f64>>,
     state: Arc<Mutex<PlayerState>>,
-    abort: Arc<AtomicBool>,
+    abort: AbortSignal,
     /// Worker-liveness flag.
     ///
     /// **Ordering contract (acquire/release):**

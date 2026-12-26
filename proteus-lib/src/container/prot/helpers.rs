@@ -133,7 +133,7 @@ pub(super) fn get_paths_track_for_slot_mut(
 ) -> Option<&mut PathsTrack> {
     let mut slot_cursor = 0usize;
     for track in tracks.iter_mut() {
-        let span = track.selections_count.max(1) as usize;
+        let span = track.slot_span();
         if slot_index < slot_cursor + span {
             return Some(track);
         }
@@ -150,7 +150,7 @@ pub(super) fn update_settings_track_slot(
 ) -> bool {
     let mut slot_cursor = 0usize;
     for track in tracks.iter_mut() {
-        let span = track.selections_count.max(1) as usize;
+        let span = track.slot_span();
         if slot_index < slot_cursor + span {
             track.level = level;
             track.pan = pan;
@@ -164,7 +164,7 @@ pub(super) fn update_settings_track_slot(
 pub(super) fn linked_paths_slots(tracks: &[PathsTrack], slot_index: usize) -> Option<Vec<usize>> {
     let mut slot_cursor = 0usize;
     for track in tracks {
-        let span = track.selections_count.max(1) as usize;
+        let span = track.slot_span();
         if slot_index < slot_cursor + span {
             return Some((slot_cursor..(slot_cursor + span)).collect());
         }
@@ -179,7 +179,7 @@ pub(super) fn linked_settings_slots(
 ) -> Option<Vec<usize>> {
     let mut slot_cursor = 0usize;
     for track in tracks {
-        let span = track.selections_count.max(1) as usize;
+        let span = track.slot_span();
         if slot_index < slot_cursor + span {
             return Some((slot_cursor..(slot_cursor + span)).collect());
         }
@@ -219,6 +219,9 @@ pub(super) fn collect_legacy_tracks(
         let (Some(starting_index), Some(length)) = (track.starting_index, track.length) else {
             continue;
         };
+        if length == 0 {
+            continue;
+        }
         let starting_index = starting_index + 1;
         let index = rand::thread_rng().gen_range(starting_index..(starting_index + length));
         if let Some(track_duration) = info.get_duration(index) {

@@ -113,7 +113,7 @@ pub(super) fn pause_sink(
 
 // Start or resume sink playback with optional fade-in.
 pub(super) fn resume_sink(ctx: &ThreadContext, sink: &Sink, fade_seconds: f32) {
-    let target_volume = *ctx.lock_volume_recoverable();
+    let target_volume = sanitize_volume(*ctx.lock_volume_recoverable());
     if let Some(elapsed_ms) = super::timing::play_trace_elapsed_ms(ctx) {
         debug!(
             "play trace: resume_sink begin fade_s={:.3} target_volume={:.3} +{}ms",
@@ -148,6 +148,15 @@ pub(super) fn resume_sink(ctx: &ThreadContext, sink: &Sink, fade_seconds: f32) {
     }
     if let Some(elapsed_ms) = super::timing::play_trace_elapsed_ms(ctx) {
         debug!("play trace: resume_sink fade complete +{}ms", elapsed_ms);
+    }
+}
+
+// Clamp a requested volume to a usable gain; `clamp` below panics on a bad range.
+fn sanitize_volume(volume: f32) -> f32 {
+    if volume.is_finite() {
+        volume.max(0.0)
+    } else {
+        0.0
     }
 }
 
@@ -282,6 +291,13 @@ mod tests {
     use super::{latency_budget_allows_append, open_output_stream_with_retry_hooks};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn sanitize_volume_rejects_unusable_gains() {
+        assert_eq!(super::sanitize_volume(0.5), 0.5);
+        assert_eq!(super::sanitize_volume(-1.0), 0.0);
+        assert_eq!(super::sanitize_volume(f32::NAN), 0.0);
+    }
 
     #[test]
     fn open_output_stream_retry_hooks_exhaust_retries_without_sleeping_real_time() {
